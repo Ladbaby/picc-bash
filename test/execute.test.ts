@@ -578,3 +578,185 @@ test("large output: result over threshold is persisted to a tool-results file", 
 		else process.env.BASH_MAX_OUTPUT_LENGTH = prev;
 	}
 });
+// ============================================================================
+// Regressions for the "sleep hangs forever under hapi" field report.
+// ============================================================================
+
+/**
+ * 3c: a background task's completion must reach the *transcript*, not just
+ * `ctx.ui.notify`. Headless hosts install a no-op UI, so a notify-only
+ * announcement meant neither the host nor the model ever learned the task had
+ * finished — the actual "hangs forever" symptom.
+ */
+test("background: completion is delivered to the transcript, not only the UI", async () => {
+	const description = "transcript-delivery";
+	const sent: Array<{ customType: string; content: string; details?: unknown }> = [];
+	// A second extension instance gives us a fresh `sendMessage` sink; the
+	// module-level sender is captured at registration time.
+	const localTools: RegisteredTool[] = [];
+	extension({
+		registerTool: (def: RegisteredTool) => localTools.push(def),
+		registerFlag: () => {},
+		sendMessage: (message: { customType: string; content: string; details?: unknown }) => {
+			sent.push(message);
+		},
+		on: () => {},
+	} as never);
+	const localBash = localTools.find((t) => t.name === config.toolName);
+	assert.ok(localBash?.execute, "local bash tool");
+
+	const done = new Promise<void>((resolve) => {
+		const check = setInterval(() => {
+			if (sent.some((m) => m.details && (m.details as { description?: string }).description === description)) {
+				clearInterval(check);
+				resolve();
+			}
+		}, 50);
+		setTimeout(() => {
+			clearInterval(check);
+			resolve();
+		}, 15_000);
+	});
+
+	await localBash.execute!(
+		"call-transcript",
+		{ command: "exit 0", description, run_in_background: true },
+		undefined,
+		undefined,
+		ctx,
+	);
+	await done;
+
+	const message = sent.find(
+		(m) => (m.details as { description?: string } | undefined)?.description === description,
+	);
+	assert.ok(message, "completion reached the transcript");
+	assert.equal(message.customType, "picc-bash-task-complete");
+	assert.match(message.content, /completed \(exit 0\)/);
+	assert.match(message.content, /\.output/, "message points at the output file");
+	assert.equal((message.details as { status: string }).status, "completed");
+});
+
+/**
+ * 3b: auto-backgrounding must not turn a "wait" into "fire and forget".
+ *
+ * Only a *literal* leading `sleep` was exempt, so `bash -c "sleep 300; echo
+ * done"` was promoted to a background task on timeout: the tool returned after
+ * ~20 s for a 300 s command and the trailing output never reached the model.
+ */
+for (const [label, command] of [
+	["wrapped sleep with trailing output", 'bash -c "sleep 30; echo done"'],
+	["sh -c wrapped sleep", "sh -c 'sleep 30'"],
+	["timeout-wrapped sleep", "timeout 30 sleep 30"],
+	["env-wrapped sleep", 'env FOO=1 bash -c "sleep 30"'],
+] as const) {
+	test(`foreground: ${label} is not auto-backgrounded`, async () => {
+		if (process.platform === "win32") return;
+		await assert.rejects(
+			(async () =>
+				await bash.execute!(
+					"call-wrapped-sleep",
+					{ command, timeout: 400 },
+					undefined,
+					undefined,
+					ctx,
+				)),
+			/Command timed out/,
+			`${command} should time out rather than be backgrounded`,
+		);
+	});
+}
+
+test("foreground: real work before a sleep stays auto-backgroundable", async () => {
+	// The exemption is about commands *dominated* by sleeping, not any command
+	// that happens to contain `sleep`.
+	if (process.platform === "win32") return;
+	const r = await bash.execute!(
+		"call-real-then-sleep",
+		{ command: "echo marker && sleep 30", timeout: 400 },
+		undefined,
+		undefined,
+		ctx,
+	);
+	const details = r.details as { backgroundTaskId?: string };
+	assert.ok(details?.backgroundTaskId, "a command doing real work first is backgrounded");
+	await taskStop.execute!(
+		"call-real-then-sleep-stop",
+		{ task_id: details.backgroundTaskId },
+		undefined,
+		undefined,
+		ctx,
+	);
+});
+
+/**
+ * 3a: `session_shutdown` must reap background tasks.
+ *
+ * `startBackgroundTask` spawns `detached` on Unix, so a task that outlives the
+ * session leaks a whole process group — the orphaned `sleep` seen after a clean
+ * shim exit.
+ */
+test("shutdown: session_shutdown reaps running background tasks", async () => {
+	if (process.platform === "win32") return;
+	const tools: RegisteredTool[] = [];
+	const handlers = new Map<string, Array<(event: unknown, ctx?: unknown) => unknown>>();
+	// A dedicated extension instance so we can fire session_shutdown ourselves
+	// without disturbing the shared registration above.
+	extension({
+		registerTool: (def: RegisteredTool) => tools.push(def),
+		registerFlag: () => {},
+		sendMessage: () => {},
+		on: (event: string, handler: (e: unknown, c?: unknown) => unknown) => {
+			if (!handlers.has(event)) handlers.set(event, []);
+			handlers.get(event)!.push(handler);
+		},
+	} as never);
+
+	const localBash = tools.find((t) => t.name === config.toolName);
+	assert.ok(localBash?.execute, "local bash tool");
+
+	const started = await localBash.execute!(
+		"call-reap",
+		{ command: "sleep 137", run_in_background: true },
+		undefined,
+		undefined,
+		ctx,
+	);
+	const taskId = (started.details as { backgroundTaskId: string }).backgroundTaskId;
+	assert.ok(taskId, "background task started");
+
+	const pidAlive = (pid: number): boolean => {
+		try {
+			process.kill(pid, 0);
+			return true;
+		} catch {
+			return false;
+		}
+	};
+
+	// Find the task's pid by walking our own children.
+	const pgrepPid = (): number | undefined => {
+		try {
+			const out = childProcess.execSync(`pgrep -f 'sleep 137' || true`, {
+				encoding: "utf-8",
+			});
+			const first = out.split("\n").map((l) => l.trim()).find(Boolean);
+			return first ? Number(first) : undefined;
+		} catch {
+			return undefined;
+		}
+	};
+	await new Promise((r) => setTimeout(r, 300));
+	const pid = pgrepPid();
+	assert.ok(pid, "background child is running before shutdown");
+
+	await Promise.all(
+		(handlers.get("session_shutdown") ?? []).map((h) =>
+			h({ type: "session_shutdown", reason: "quit" }),
+		),
+	);
+	// SIGTERM lands immediately; allow a moment for the process to disappear.
+	await new Promise((r) => setTimeout(r, 1000));
+
+	assert.equal(pidAlive(pid!), false, `pid ${pid} must be gone after session_shutdown`);
+});

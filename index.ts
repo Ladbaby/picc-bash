@@ -142,6 +142,12 @@ export const config = { toolName: loadToolName() };
 const DEFAULT_TIMEOUT_MS = 120_000; // 2 minutes
 const MAX_TIMEOUT_MS = 600_000; // 10 minutes
 const MAX_TASK_AGE_MS = 7 * 24 * 60 * 60 * 1000; // 7 days
+/**
+ * Grace period between SIGTERM and SIGKILL when reaping background tasks on
+ * session shutdown. Long enough for a cooperating process to flush, short
+ * enough that teardown never feels stuck.
+ */
+const REAP_SIGKILL_DELAY_MS = 1_000;
 
 // ---------------------------------------------------------------------------
 // Large tool-result handling (mirrors Claude Code).
@@ -622,6 +628,34 @@ function persistLargeOutputIfExceeds(
 const taskCache = new Map<string, BackgroundTask>();
 /** Captured session context for notifications. */
 let extensionContext: ExtensionContext | undefined;
+/**
+ * Context captured from the most recent tool call.
+ *
+ * `session_start` — where `extensionContext` is normally set — only fires from
+ * pi's `session.bindExtensions()`. Hosts that build a session programmatically
+ * (the Claude shim, RPC mode) may never call it, leaving `extensionContext`
+ * undefined for the whole session. Tool calls always receive a context, so we
+ * fall back to it; that keeps background-task notifications working headlessly.
+ */
+let toolCallContext: ExtensionContext | undefined;
+/**
+ * Sender for extension-authored messages, captured from the extension API.
+ * `sendMessage` is what puts a background-task completion into the transcript,
+ * which is the only channel a headless host actually renders.
+ */
+let messageSender:
+	| ((message: {
+			customType: string;
+			content: string;
+			display: boolean;
+			details?: unknown;
+	  }) => void)
+	| undefined;
+
+/** The most specific context available for notifications. */
+function activeContext(): ExtensionContext | undefined {
+	return extensionContext ?? toolCallContext;
+}
 
 function ensureTasksDir(ctx?: ExtensionContext): string {
 	const dir = getTasksDir(ctx);
@@ -666,6 +700,54 @@ function getTask(taskId: string): BackgroundTask | undefined {
 	return taskCache.get(taskId);
 }
 
+/**
+ * Kill every still-running background task and clear the cache.
+ *
+ * `session_shutdown` is the last chance to release session-scoped resources,
+ * and it must be idempotent (pi may emit it more than once, and a session can
+ * be replaced rather than merely closed). Background tasks are spawned
+ * `detached` on Unix, so leaving them alone leaks an entire process group per
+ * task — the reported "sleep hangs forever, then the abort button doesn't
+ * kill it" cluster.
+ *
+ * Marked `killed` *before* signalling so the child's own `exit` handler sees
+ * an intentional stop and does not emit a completion notification on the way
+ * out (noise during teardown).
+ *
+ * Returns the number of tasks reaped.
+ */
+function reapBackgroundTasks(reason: string): number {
+	let reaped = 0;
+	for (const task of taskCache.values()) {
+		if (task.status !== "running") continue;
+		reaped += 1;
+		// Record the intent first: the exit handler bails out on `killed`.
+		upsertTask({
+			...task,
+			status: "killed",
+			exitCode: null,
+			completedAt: Date.now(),
+			interrupted: true,
+		});
+		if (task.pid === undefined) continue;
+		// SIGTERM first so a cooperating process can flush; SIGKILL a moment
+		// later for anything that ignores it. Timers are unref'd so a stuck
+		// child can never keep the host process alive.
+		killTaskProcess(task.pid, "SIGTERM");
+		const escalate = setTimeout(() => {
+			killTaskProcess(task.pid as number, "SIGKILL");
+		}, REAP_SIGKILL_DELAY_MS);
+		escalate.unref?.();
+	}
+	if (reaped > 0) {
+		process.stderr.write(
+			`[picc-bash] reaped ${reaped} background task(s) on ${reason}\n`,
+		);
+	}
+	taskCache.clear();
+	return reaped;
+}
+
 // ============================================================================
 // Cross-platform process kill (tree-kill, mirrors ShellCommand.ts #doKill
 // which uses `import treeKill from 'tree-kill'; treeKill(pid, 'SIGKILL')`).
@@ -681,6 +763,33 @@ function killProcess(pid: number, signal: NodeJS.Signals = "SIGKILL"): void {
 		treeKill(pid, signal);
 	} catch {
 		// Process may already be gone — treat as success (matches Claude Code).
+	}
+}
+
+/**
+ * Kill a background task's whole process group.
+ *
+ * `startBackgroundTask` spawns with `detached: true` on Unix, which makes the
+ * child a process-group leader (pgid === pid). Signalling `-pgid` therefore
+ * reaches every descendant in one shot, including grandchildren that a
+ * PID-walking tree-kill can miss once the shell re-parents or exits. On
+ * Windows there is no process group, so we keep the tree-kill path.
+ */
+function killTaskProcess(
+	pid: number,
+	signal: NodeJS.Signals = "SIGKILL",
+): void {
+	if (process.platform === "win32") {
+		killProcess(pid, signal);
+		return;
+	}
+	try {
+		process.kill(-pid, signal);
+		return;
+	} catch {
+		// No such group (already reaped, or not a group leader) — fall back to
+		// the PID tree so a non-detached child is still cleaned up.
+		killProcess(pid, signal);
 	}
 }
 
@@ -740,7 +849,135 @@ function resolveTimeoutMs(requested: number | undefined): number {
 function isAutobackgroundingAllowed(command: string): boolean {
 	const baseCommand = command.split(/\s+/)[0]?.trim();
 	if (!baseCommand) return true;
-	return !DISALLOWED_AUTO_BACKGROUND_COMMANDS.includes(baseCommand);
+	if (DISALLOWED_AUTO_BACKGROUND_COMMANDS.includes(baseCommand)) return false;
+	// A wrapper whose only real work is sleeping looks nothing like `sleep` to
+	// the base-token check, yet auto-backgrounding it turns "wait 5 minutes"
+	// into a fire-and-forget task. That is a silent behaviour change at the
+	// 2-minute mark, so unwrap the common cases and re-check.
+	return !onlySleeps(command);
+}
+
+/**
+ * Shell wrappers that just run another command, mapped to whether their
+ * "command" argument is introduced by a flag (`bash -c …`) or is simply the
+ * next positional token (`timeout 30 sleep 5`, `nohup sleep 5`).
+ */
+const COMMAND_WRAPPERS: Readonly<Record<string, "flag" | "positional">> = {
+	bash: "flag",
+	sh: "flag",
+	zsh: "flag",
+	dash: "flag",
+	env: "positional",
+	nohup: "positional",
+	nice: "positional",
+	command: "positional",
+	exec: "positional",
+	timeout: "positional",
+};
+
+/**
+ * Wrapper flags whose *value* is the command. `bash -c "…"`, `sh -lc "…"`.
+ * These consume the very token we want, so they end option scanning and
+ * hand the rest back as the command.
+ */
+const COMMAND_VALUE_FLAGS: readonly string[] = [
+	"-c",
+	"-lc",
+	"-ic",
+	"-ec",
+	"-xc",
+];
+
+/** Wrapper flags that take a value we must skip (but that value is not the command). */
+const VALUE_TAKING_FLAGS: readonly string[] = [
+	"-u",
+	"-d",
+	"-n",
+	"-s",
+	"-k",
+	"-o",
+	"-e",
+	"--signal",
+	"--kill-after",
+];
+
+/**
+ * `timeout`'s duration argument: `30`, `5s`, `2.5m`, `1h30m`. Skipped so the
+ * wrapped command is not mistaken for the duration.
+ */
+const DURATION_RE = /^\d+(?:\.\d+)?[smhd]?(?:\d+[smhd])*$/;
+
+/**
+ * Strip a shell wrapper down to the command it actually runs.
+ *
+ *   bash -c "sleep 300; echo done"  -> sleep 300; echo done
+ *   timeout 300 sleep 5             -> sleep 5
+ *   env FOO=1 bash -c "sleep 5"     -> sleep 5
+ */
+function unwrapCommand(command: string): string {
+	let current = command.trim();
+	for (let depth = 0; depth < 8; depth += 1) {
+		const tokens = current.split(/\s+/).filter(Boolean);
+		if (tokens.length < 2) return current;
+		const head = tokens[0];
+		const kind = COMMAND_WRAPPERS[head];
+		if (kind === undefined) return current;
+
+		let index = 1;
+		while (index < tokens.length) {
+			const token = tokens[index];
+			if (token.startsWith("-") && token.length > 1) {
+				if (COMMAND_VALUE_FLAGS.includes(token)) {
+					// Everything after this flag IS the command.
+					index += 1;
+					break;
+				}
+				index += VALUE_TAKING_FLAGS.includes(token) ? 2 : 1;
+				continue;
+			}
+			// `env FOO=1 …` assignments.
+			if (/^[A-Za-z_][A-Za-z0-9_]*=/.test(token)) {
+				index += 1;
+				continue;
+			}
+			// `timeout 30 …` duration.
+			if (head === "timeout" && DURATION_RE.test(token)) {
+				index += 1;
+				continue;
+			}
+			break;
+		}
+
+		const rest = tokens.slice(index).join(" ");
+		// `bash -c "…"` leaves the command quoted; drop one layer of quotes.
+		const unquoted = rest.replace(/^["']|["']$/g, "");
+		if (!unquoted || unquoted === current) return current;
+		current = unquoted;
+	}
+	return current;
+}
+
+/**
+ * Whether a command is *dominated* by a disallowed (sleeping) command.
+ *
+ * The base-token check only sees `bash -c "sleep 300; echo done"` as `bash`, so
+ * such a command was auto-backgrounded at the timeout and the tool returned
+ * immediately — a silent "wait" turning into "fire and forget", with the
+ * trailing output never reaching the model.
+ *
+ * The leading command decides: a `sleep` dominates the wall-clock time of
+ * everything chained after it, so the whole thing behaves like a sleep and is
+ * left to hit the normal timeout. A command that does real work *first*
+ * (`echo hi && sleep 30`, `npm test; sleep 5`) stays backgroundable.
+ */
+function onlySleeps(command: string): boolean {
+	const unwrapped = unwrapCommand(command);
+	const first = unwrapped.split(/;|&&|\|\||\n|\|/)[0]?.trim();
+	if (!first) return false;
+	const base = first.split(/\s+/)[0]?.trim();
+	return (
+		base !== undefined && DISALLOWED_AUTO_BACKGROUND_COMMANDS.includes(base)
+	);
 }
 
 // ============================================================================
@@ -1423,14 +1660,49 @@ async function startBackgroundTask(
 	return task;
 }
 
+/**
+ * Announce a background-task completion.
+ *
+ * `ctx.ui.notify` is a *display* channel: it is a no-op in headless hosts (the
+ * Claude shim, RPC mode), so relying on it alone meant nobody — not the host
+ * and not the model — ever learned the task had finished. That is the
+ * "backgrounded command hangs forever" symptom.
+ *
+ * So we also push a custom message into the session transcript. That surfaces
+ * in the host's chat and gives the model a chance to react. The UI toast is
+ * kept for interactive pi sessions, where it is still the right affordance.
+ */
 function notifyTaskComplete(task: BackgroundTask): void {
-	const ctx = extensionContext;
-	if (!ctx) return;
 	const desc = task.description ?? task.command.slice(0, 60);
 	const ok = task.status === "completed";
 	const msg = ok
 		? `Background task "${desc}" completed (exit ${task.exitCode})`
 		: `Background task "${desc}" ${task.status} (exit ${task.exitCode ?? "?"})`;
+
+	// 1. Transcript: the channel a headless host actually renders.
+	if (messageSender) {
+		try {
+			messageSender({
+				customType: "picc-bash-task-complete",
+				content: `${msg}. Output: ${task.outputPath}`,
+				display: true,
+				details: {
+					taskId: task.id,
+					status: task.status,
+					exitCode: task.exitCode,
+					outputPath: task.outputPath,
+					command: task.command,
+					description: task.description,
+				},
+			});
+		} catch {
+			// Sending is best-effort; never let a notification break teardown.
+		}
+	}
+
+	// 2. UI toast: interactive sessions only (no-op in headless).
+	const ctx = activeContext();
+	if (!ctx) return;
 	try {
 		ctx.ui.notify(msg, ok ? "info" : "warning");
 	} catch {
@@ -1443,14 +1715,32 @@ function notifyTaskComplete(task: BackgroundTask): void {
 // ============================================================================
 
 export default function (pi: ExtensionAPI) {
+	// Capture the transcript sender once. `sendMessage` is how a background-task
+	// completion reaches a headless host (and the model); see
+	// `notifyTaskComplete`.
+	if (typeof pi.sendMessage === "function") {
+		messageSender = (message) => {
+			// No `deliverAs: "nextTurn"` and no `triggerTurn`: the former parks
+			// the message until a turn that may never arrive, the latter starts
+			// a new model run. We want it appended to the transcript *now* — pi
+			// emits message_start/message_end for it, which is what the host
+			// renders and what the model sees on its next call.
+			pi.sendMessage(message);
+		};
+	}
+
 	pi.on("session_start", (_event, ctx) => {
 		extensionContext = ctx;
 		// Reap stale output files from prior sessions (best-effort).
 		cleanupOldOutputFiles();
 	});
 
-	pi.on("session_shutdown", () => {
+	pi.on("session_shutdown", (event) => {
+		// Reap before dropping the context: a detached background task leaks a
+		// whole process group if it outlives the session.
+		reapBackgroundTasks(event?.reason ?? "shutdown");
 		extensionContext = undefined;
+		toolCallContext = undefined;
 		cleanupOldOutputFiles();
 	});
 
@@ -1667,6 +1957,11 @@ Important:
 		},
 
 		async execute(toolCallId, params, signal, _onUpdate, ctx) {
+			// `session_start` only fires when the host calls
+			// `session.bindExtensions()`. Headless hosts may not, so remember the
+			// context a tool call hands us — it is what background-task
+			// notifications need to render.
+			toolCallContext = ctx;
 			const { command, timeout, description } = params;
 			const runInBackground = isBackgroundDisabled
 				? false
@@ -1878,7 +2173,10 @@ Important:
 		}
 
 		if (task.pid !== undefined) {
-			killProcess(task.pid);
+			// Kill the whole process group on Unix: the task was spawned
+			// `detached`, so signalling only the leader can leave grandchildren
+			// (e.g. `sh -c "…"` children) running.
+			killTaskProcess(task.pid);
 		}
 
 		const updated: BackgroundTask = {
